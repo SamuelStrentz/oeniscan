@@ -1,9 +1,11 @@
 // =====================================================================
-//  OENISCAN — application (lot 1)
+//  OENISCAN — application (lot 3)
 // =====================================================================
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
-import { SUPABASE_URL, SUPABASE_KEY, VERSION } from './config.js';
+import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
+import { analyserSansIA, chargerConnaissances, norm, VERSION_LOCALE } from './moteur-local.js';
 
+const VERSION = 'lot 3';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const BUCKET = 'etiquettes';
 
@@ -29,13 +31,20 @@ const CHAMPS = [
 ];
 const CLES_FICHE = CHAMPS.map((c) => c.cle);
 const CHAMPS_CLES = ['domaine', 'cuvee', 'appellation', 'millesime', 'couleur']; // pour juger si le moteur est prêt
-const STATUTS = { brouillon: 'En cours', analyse: 'À vérifier', valide: 'Validé', erreur: 'Erreur' };
+const STATUTS = {
+  brouillon: 'Incomplet', en_attente: 'En file', en_cours: 'Analyse…', analyse: 'À vérifier', valide: 'Validé', erreur: 'Erreur',
+};
+const MOTEURS = { ia: '🤖 Avec IA', local: '🔍 Sans IA' };
 
 const app = document.getElementById('app');
 const couche = document.getElementById('couche');
 let moi = null;            // { id, pseudo }
 let filtre = 'tous';
 const urls = new Map();    // cache des URL signées des photos
+let moteurChoisi = 'ia';
+try { moteurChoisi = localStorage.getItem('oeniscan.moteur') === 'local' ? 'local' : 'ia'; } catch { /* rien */ }
+const memoriserMoteur = (m) => { moteurChoisi = m; try { localStorage.setItem('oeniscan.moteur', m); } catch { /* rien */ } };
+const heure = (d) => new Date(d).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 
 // ---------------------------------------------------------------------
 // Outils
@@ -160,7 +169,7 @@ function ouvrirMenu() {
     <label class="aide" for="pseudo">Ton pseudo (visible par les autres testeurs)</label>
     <input class="saisie" id="pseudo" value="${esc(moi.pseudo)}">
     <button class="btn secondaire" id="m-pseudo">Enregistrer le pseudo</button>
-    <button class="btn secondaire" id="m-stats">📊 Fiabilité du moteur</button>
+    <button class="btn secondaire" id="m-stats">📊 Fiabilité des moteurs</button>
     <button class="btn danger" id="m-sortie">Se déconnecter</button>
     <div class="version">Oeniscan · ${esc(VERSION)}</div>
   </div>`;
@@ -180,19 +189,30 @@ function ouvrirMenu() {
 // ---------------------------------------------------------------------
 // Liste des scans
 // ---------------------------------------------------------------------
-async function tauxCorrection() {
-  const { data } = await sb.from('stats_champs').select('*');
-  const lignes = (data ?? []).filter((l) => CHAMPS_CLES.includes(l.champ));
-  const total = lignes.reduce((s, l) => s + l.total, 0);
-  const corr = lignes.reduce((s, l) => s + l.corrections, 0);
-  return { lignes: data ?? [], taux: total ? (100 * corr) / total : null };
+// Fiabilité IA : % de champs clés non corrigés sur les 50 derniers scans validés par l'IA
+async function fiabiliteIA() {
+  const { data } = await sb.from('stats_champs').select('*').eq('moteur', 'ia');
+  const cles = (data ?? []).filter((l) => CHAMPS_CLES.includes(l.champ));
+  const total = cles.reduce((t, l) => t + Number(l.total), 0);
+  const corr = cles.reduce((t, l) => t + Number(l.corrections), 0);
+  return { lignes: data ?? [], fiabilite: total ? 100 - (100 * corr) / total : null };
 }
-function verdict(taux, nbValides) {
-  if (taux === null || nbValides < 10) return '<span class="verdict moyen">En rodage</span>';
-  if (taux < 5 && nbValides >= 50) return '<span class="verdict ok">Prêt pour Œnoleptica</span>';
-  if (taux < 20) return '<span class="verdict moyen">En progrès</span>';
+// Fiabilité sans IA : % de champs clés justes au banc d'essai (version actuelle du moteur)
+async function fiabiliteLocale() {
+  const { data } = await sb.from('stats_banc').select('*').eq('version', VERSION_LOCALE);
+  const cles = (data ?? []).filter((l) => CHAMPS_CLES.includes(l.champ));
+  const total = cles.reduce((t, l) => t + Number(l.total), 0);
+  const justes = cles.reduce((t, l) => t + Number(l.justes), 0);
+  const nbScans = Math.max(0, ...(data ?? []).map((l) => Number(l.nb_scans)));
+  return { lignes: data ?? [], fiabilite: total ? (100 * justes) / total : null, nbScans };
+}
+function verdict(fiab, nb, objectif) {
+  if (fiab === null || nb < 10) return '<span class="verdict moyen">En rodage</span>';
+  if (fiab >= 95 && nb >= 50) return `<span class="verdict ok">${objectif}</span>`;
+  if (fiab >= 80) return '<span class="verdict moyen">En progrès</span>';
   return '<span class="verdict ko">Pas prêt</span>';
 }
+const pct = (v) => (v === null ? '–' : Math.round(v) + ' %');
 
 async function vueListe() {
   app.innerHTML = entete('Oeniscan') + `<div class="page">
@@ -213,21 +233,23 @@ async function vueListe() {
     sb.from('scans').select('id', { count: 'exact', head: true }),
     sb.from('scans').select('id', { count: 'exact', head: true }).eq('statut', 'valide'),
     sb.from('scans').select('id', { count: 'exact', head: true }).eq('auteur', moi.id),
-    tauxCorrection(),
-  ]).then(([tous, valides, miens, stats]) => {
+    fiabiliteIA(),
+    fiabiliteLocale(),
+  ]).then(([tous, valides, miens, ia, local]) => {
     const el = document.getElementById('bandeau');
     if (!el) return;
     el.innerHTML = `
       <div><b>${tous.count ?? 0}</b><span>scans</span></div>
       <div><b>${valides.count ?? 0}</b><span>validés</span></div>
       <div><b>${miens.count ?? 0}</b><span>par toi</span></div>
-      <div><b>${stats.taux === null ? '–' : stats.taux.toFixed(0) + ' %'}</b><span>corrigés</span><br>${verdict(stats.taux, valides.count ?? 0)}</div>`;
+      <div><b>${pct(ia.fiabilite)}</b><span>fiabilité IA</span></div>
+      <div><b>${pct(local.fiabilite)}</b><span>sans IA</span><br>${verdict(local.fiabilite, local.nbScans, 'Autonome')}</div>`;
     el.onclick = () => (location.hash = '#/stats');
   });
 
   // Liste
   let req = sb.from('scans')
-    .select('id, statut, cree_le, auteur, profils(pseudo), photos(chemin, face, rang), detections(champ, valeur_detectee, valeur_finale, statut)')
+    .select('id, statut, moteur, cree_le, auteur, profils(pseudo), photos(chemin, face, rang), detections(champ, valeur_detectee, valeur_finale, statut)')
     .eq('photos.face', 'avant').eq('photos.rang', 1)
     .in('detections.champ', ['domaine', 'cuvee', 'appellation', 'millesime', 'couleur'])
     .order('cree_le', { ascending: false }).limit(200);
@@ -248,7 +270,7 @@ async function vueListe() {
       <div class="infos">
         <div class="titre"><i class="pastille ${classeCouleur(v.couleur)}"></i><span>${esc(v.domaine || (s.statut === 'valide' ? 'Domaine non renseigné' : 'Scan n° ' + s.id))}</span>${v.millesime ? `<span>${esc(v.millesime)}</span>` : ''}</div>
         <div class="sous">${esc(sous || '—')}</div>
-        <div class="meta">${esc(s.profils?.pseudo ?? '?')} · ${date(s.cree_le)}</div>
+        <div class="meta">${s.moteur === 'local' ? '🔍' : '🤖'} ${esc(s.profils?.pseudo ?? '?')} · ${date(s.cree_le)}</div>
       </div>
       <span class="statut ${s.statut}">${STATUTS[s.statut]}</span>
     </li>`;
@@ -264,6 +286,11 @@ function vueNouveau() {
   let sansContre = false;
 
   app.innerHTML = entete('Nouveau scan', true) + `<div class="page">
+    <div class="switch" role="group" aria-label="Moteur d'analyse">
+      <button type="button" data-moteur="ia" class="${moteurChoisi === 'ia' ? 'actif' : ''}">${MOTEURS.ia}</button>
+      <button type="button" data-moteur="local" class="${moteurChoisi === 'local' ? 'actif' : ''}">${MOTEURS.local}</button>
+    </div>
+    <p class="aide" id="aide-moteur"></p>
     <p class="aide">Prends jusqu'à 3 photos par face, sous des angles différents (de face, un peu à gauche, un peu à droite). Minimum : 1 photo avant et 1 photo arrière.</p>
     ${['avant', 'arriere'].map((face) => `
       <section class="face" data-face="${face}">
@@ -282,6 +309,17 @@ function vueNouveau() {
   lierEntete();
 
   const bouton = app.querySelector('#analyser');
+  const aideMoteur = () => {
+    app.querySelector('#aide-moteur').textContent = moteurChoisi === 'ia'
+      ? 'Gemini lit l\'étiquette sur ses serveurs. S\'il est indisponible, le scan part en file d\'attente et sera analysé automatiquement plus tard.'
+      : 'Lecture sur ton téléphone, sans service d\'IA externe : le texte est lu par OCR (Tesseract), puis rangé par des règles et par ce que la base a appris.';
+  };
+  aideMoteur();
+  app.querySelectorAll('[data-moteur]').forEach((b) => (b.onclick = () => {
+    memoriserMoteur(b.dataset.moteur);
+    app.querySelectorAll('[data-moteur]').forEach((x) => x.classList.toggle('actif', x === b));
+    aideMoteur();
+  }));
   const majBouton = () => {
     const okAvant = photos.avant.some(Boolean);
     const okArriere = sansContre || photos.arriere.some(Boolean);
@@ -335,7 +373,9 @@ function vueNouveau() {
     let scanId = null;
     try {
       attente('Création du scan…');
-      const { data: scan, error } = await sb.from('scans').insert({ sans_contre_etiquette: sansContre }).select('id').single();
+      const moteur = moteurChoisi;
+      const { data: scan, error } = await sb.from('scans')
+        .insert({ sans_contre_etiquette: sansContre, moteur }).select('id').single();
       if (error) throw error;
       scanId = scan.id;
 
@@ -350,7 +390,12 @@ function vueNouveau() {
       const { error: e3 } = await sb.from('photos').insert(lignes);
       if (e3) throw e3;
 
-      await lancerAnalyse(scanId);
+      if (moteur === 'local') {
+        await analyseLocale(scanId, aEnvoyer.map((p) => ({ code: `${p.face}-${p.rang}`, blob: p.blob })));
+      } else {
+        await sb.from('scans').update({ statut: 'en_attente' }).eq('id', scanId);
+        await analyseIA(scanId);
+      }
       location.replace('#/scan/' + scanId);
     } catch (e) {
       fermerCouche();
@@ -360,8 +405,9 @@ function vueNouveau() {
   };
 }
 
-async function lancerAnalyse(scanId) {
-  attente('Analyse de l\'étiquette…', 'Compte 20 à 60 secondes');
+// Analyse avec IA (Gemini, côté serveur). Si Gemini est indisponible, le scan reste en file.
+async function analyseIA(scanId) {
+  attente('Analyse par l\'IA…', 'Compte 20 à 60 secondes');
   const { data, error } = await sb.functions.invoke('analyser', { body: { scan_id: scanId } });
   fermerCouche();
   if (error) {
@@ -370,8 +416,91 @@ async function lancerAnalyse(scanId) {
     toast('Analyse impossible : ' + msg, true);
     return false;
   }
-  toast(`${data.nb_champs} champs détectés`);
-  return true;
+  if (data.ok) { toast(`${data.nb_champs} champs détectés`); return true; }
+  if (data.file) toast(`Gemini indisponible : scan mis en file, nouvel essai automatique dans ${data.dans_minutes} min`);
+  else toast('Analyse impossible : ' + data.message, true);
+  return false;
+}
+
+async function blobsDuScan(photos) {
+  const liens = await urlsSignees(photos.map((p) => p.chemin));
+  return Promise.all(photos.map(async (p, i) => ({ code: `${p.face}-${p.rang}`, blob: await (await fetch(liens[i])).blob() })));
+}
+
+// Analyse sans IA (sur le téléphone) : écrit directement le résultat dans la base
+async function analyseLocale(scanId, photos) {
+  try {
+    attente('Préparation du moteur sans IA…');
+    const savoir = await chargerConnaissances(sb);
+    const { texte_brut, champs } = await analyserSansIA(photos, savoir, (m) => attente(m, 'Lecture sur le téléphone'));
+    attente('Enregistrement…');
+    const { error: e1 } = await sb.from('detections').delete().eq('scan_id', scanId);
+    if (e1) throw e1;
+    if (champs.length) {
+      const { error: e2 } = await sb.from('detections').insert(champs.map((c) => ({
+        scan_id: scanId, champ: c.champ, valeur_detectee: c.valeur, confiance: c.confiance,
+        photo_source: c.photo, hors_schema: !CLES_FICHE.includes(c.champ),
+      })));
+      if (e2) throw e2;
+    }
+    const { error: e3 } = await sb.from('scans').update({
+      statut: 'analyse', moteur: 'local', texte_brut, modele: VERSION_LOCALE, erreur: null,
+      tokens_entree: null, tokens_sortie: null, prochaine_tentative: null, analyse_le: new Date().toISOString(),
+    }).eq('id', scanId);
+    if (e3) throw e3;
+    fermerCouche();
+    toast(`${champs.length} champs détectés sans IA`);
+    return true;
+  } catch (e) {
+    fermerCouche();
+    toast('Lecture sans IA impossible : ' + (e.message ?? e), true);
+    return false;
+  }
+}
+
+// Banc d'essai : le moteur sans IA relit une bouteille validée, on compare à la vérité
+function egal(champ, attendu, lu) {
+  if (champ === 'volume_alcool') return Number(String(attendu).replace(',', '.').replace(/[^0-9.]/g, '')) === Number(String(lu).replace(',', '.').replace(/[^0-9.]/g, ''));
+  if (champ === 'format') return String(attendu).replace(/\D/g, '') === String(lu).replace(/\D/g, '');
+  return norm(attendu) === norm(lu);
+}
+async function evaluerScan(scanId, progression = (m) => attente(m)) {
+  const { data: s, error } = await sb.from('scans').select('id, statut, photos(face, rang, chemin), detections(champ, valeur_finale, statut)').eq('id', scanId).single();
+  if (error || !s || s.statut !== 'valide') throw new Error('Scan non validé');
+  s.photos.sort((a, b) => (a.face === b.face ? a.rang - b.rang : a.face === 'avant' ? -1 : 1));
+  progression('Téléchargement des photos…');
+  const photos = await blobsDuScan(s.photos);
+  const savoir = await chargerConnaissances(sb, scanId);
+  const { champs } = await analyserSansIA(photos, savoir, progression);
+  const lu = Object.fromEntries(champs.map((c) => [c.champ, c.valeur]));
+  const attendu = Object.fromEntries(s.detections.filter((d) => d.statut !== 'a_verifier' && d.valeur_finale).map((d) => [d.champ, d.valeur_finale]));
+  const lignes = CLES_FICHE
+    .filter((c) => attendu[c] || lu[c])
+    .map((c) => ({ scan_id: scanId, version: VERSION_LOCALE, champ: c, attendu: attendu[c] ?? null, lu: lu[c] ?? null,
+      juste: Boolean(attendu[c] && lu[c] && egal(c, attendu[c], lu[c])), evaluateur: moi.id }));
+  if (lignes.length) {
+    const { error: e } = await sb.from('evaluations').upsert(lignes, { onConflict: 'scan_id,version,champ' });
+    if (e) throw e;
+  }
+  return lignes;
+}
+
+function afficherComparaison(lignes) {
+  const justes = lignes.filter((l) => l.juste).length;
+  couche.className = 'couche';
+  couche.hidden = false;
+  couche.innerHTML = `<div class="feuille">
+    <h2>Moteur sans IA : ${justes}/${lignes.length} champs justes</h2>
+    <table class="stats comparaison">
+      <tr><th>Champ</th><th>Validé</th><th>Lu sans IA</th></tr>
+      ${lignes.map((l) => `<tr class="${l.juste ? 'ok' : 'ko'}"><td>${l.juste ? '✅' : '❌'} ${esc(libelle(l.champ))}</td>
+        <td>${esc(l.attendu ?? '—')}</td><td>${esc(l.lu ?? '—')}</td></tr>`).join('')}
+    </table>
+    <p class="version">Résultat enregistré dans le banc d'essai (${esc(VERSION_LOCALE)})</p>
+    <button class="btn secondaire" id="fermer-comp">Fermer</button>
+  </div>`;
+  couche.onclick = (e) => { if (e.target === couche) fermerCouche(); };
+  couche.querySelector('#fermer-comp').onclick = fermerCouche;
 }
 
 // ---------------------------------------------------------------------
@@ -415,6 +544,10 @@ async function vueDetail(id) {
 
   const bandeau = {
     brouillon: 'Les photos n\'ont pas encore été analysées.',
+    en_attente: s.moteur === 'local'
+      ? 'En attente de lecture sans IA.'
+      : `En file d'attente : analyse automatique dès que Gemini répond${s.prochaine_tentative ? ` (prochain essai vers ${heure(s.prochaine_tentative)})` : ''}.${s.tentatives ? ` Essais : ${s.tentatives}.` : ''}`,
+    en_cours: 'Analyse en cours… Actualise dans un instant.',
     erreur: 'L\'analyse a échoué : ' + (s.erreur ?? 'erreur inconnue'),
     analyse: proprio ? 'Vérifie chaque champ, corrige ce qui est faux, puis valide. Tes corrections entraînent le moteur.' : 'En attente de vérification par ' + (s.profils?.pseudo ?? 'son auteur') + '.',
     valide: 'Validé le ' + date(s.valide_le) + (proprio ? ' · tu peux encore corriger et réenregistrer.' : ''),
@@ -449,13 +582,18 @@ async function vueDetail(id) {
       ${texteBrut.map((t) => `<h3>${esc(t.photo)}</h3><pre>${esc(t.texte)}</pre>`).join('')}
     </details></section>` : ''}
 
-    ${proprio ? `<div class="actions">
-      ${s.statut === 'analyse' || s.statut === 'valide' ? `<button class="btn plein" id="valider">${s.statut === 'valide' ? 'Réenregistrer' : 'Valider le scan'}</button>` : ''}
-      ${s.statut !== 'valide' ? '<button class="btn secondaire plein" id="relancer">Relancer l\'analyse</button>' : ''}
-      <button class="btn danger plein" id="supprimer">Supprimer ce scan</button>
-    </div>` : ''}
+    <div class="actions">
+      ${proprio && (s.statut === 'analyse' || s.statut === 'valide') ? `<button class="btn plein" id="valider">${s.statut === 'valide' ? 'Réenregistrer' : 'Valider le scan'}</button>` : ''}
+      ${s.statut === 'en_cours' ? '<button class="btn secondaire plein" id="actualiser">Actualiser</button>' : ''}
+      ${proprio && !['valide', 'en_cours'].includes(s.statut) ? `<div class="deux">
+        <button class="btn secondaire" id="relancer-ia">${MOTEURS.ia}</button>
+        <button class="btn secondaire" id="relancer-local">${MOTEURS.local}</button>
+      </div><p class="aide" style="margin:-4px 0 0;font-size:12px;text-align:center">${s.statut === 'analyse' ? 'Relancer l\'analyse avec l\'un ou l\'autre moteur' : 'Lancer l\'analyse maintenant'}</p>` : ''}
+      ${s.statut === 'valide' ? '<button class="btn secondaire plein" id="tester-local">🔍 Tester le moteur sans IA sur cette bouteille</button>' : ''}
+      ${proprio ? '<button class="btn danger plein" id="supprimer">Supprimer ce scan</button>' : ''}
+    </div>
 
-    <p class="meta-scan">Par ${esc(s.profils?.pseudo ?? '?')} le ${date(s.cree_le)}${s.modele ? ' · ' + esc(s.modele) : ''}${s.tokens_entree ? ` · ${s.tokens_entree + (s.tokens_sortie ?? 0)} tokens` : ''}</p>`;
+    <p class="meta-scan">${MOTEURS[s.moteur] ?? ''} · Par ${esc(s.profils?.pseudo ?? '?')} le ${date(s.cree_le)}${s.modele ? ' · ' + esc(s.modele) : ''}${s.tokens_entree ? ` · ${s.tokens_entree + (s.tokens_sortie ?? 0)} tokens` : ''}</p>`;
 
   const page = app.querySelector('.page');
   page.querySelectorAll('.bande-photos img').forEach((img) => (img.onclick = () => voirPhoto(img.dataset.url)));
@@ -468,6 +606,18 @@ async function vueDetail(id) {
     if (!ch) return;
     ch.classList.toggle('modifie', e.target.value.trim() !== ch.dataset.init);
     e.target.classList.toggle('vide', !e.target.value);
+  });
+
+  page.querySelector('#actualiser')?.addEventListener('click', () => vueDetail(id));
+  page.querySelector('#tester-local')?.addEventListener('click', async () => {
+    try {
+      const lignes = await evaluerScan(id);
+      fermerCouche();
+      afficherComparaison(lignes);
+    } catch (e) {
+      fermerCouche();
+      toast('Test impossible : ' + (e.message ?? e), true);
+    }
   });
 
   if (!proprio) return;
@@ -503,9 +653,23 @@ async function vueDetail(id) {
     vueDetail(id);
   });
 
-  page.querySelector('#relancer')?.addEventListener('click', async () => {
-    if (s.detections.some((d) => d.statut !== 'a_verifier') && !confirm('Relancer effacera les champs actuels. Continuer ?')) return;
-    await lancerAnalyse(id);
+  const confirmerRelance = () => !s.detections.length || confirm('Relancer remplacera les champs actuels. Continuer ?');
+  page.querySelector('#relancer-ia')?.addEventListener('click', async () => {
+    if (!confirmerRelance()) return;
+    memoriserMoteur('ia');
+    await analyseIA(id);
+    vueDetail(id);
+  });
+  page.querySelector('#relancer-local')?.addEventListener('click', async () => {
+    if (!confirmerRelance()) return;
+    memoriserMoteur('local');
+    attente('Téléchargement des photos…');
+    try {
+      await analyseLocale(id, await blobsDuScan(s.photos));
+    } catch (e) {
+      fermerCouche();
+      toast('Erreur : ' + (e.message ?? e), true);
+    }
     vueDetail(id);
   });
 
@@ -525,11 +689,12 @@ async function vueDetail(id) {
 // Fiabilité du moteur
 // ---------------------------------------------------------------------
 async function vueStats() {
-  app.innerHTML = entete('Fiabilité du moteur', true) + '<div class="page"><p class="aide">Chargement…</p></div>';
+  app.innerHTML = entete('Fiabilité des moteurs', true) + '<div class="page"><p class="aide">Chargement…</p></div>';
   lierEntete();
 
-  const [{ lignes, taux }, { count: nbValides }, { data: contrib }] = await Promise.all([
-    tauxCorrection(),
+  const [ia, local, { count: nbValides }, { data: contrib }] = await Promise.all([
+    fiabiliteIA(),
+    fiabiliteLocale(),
     sb.from('scans').select('id', { count: 'exact', head: true }).eq('statut', 'valide'),
     sb.from('scans').select('auteur, profils(pseudo)').eq('statut', 'valide'),
   ]);
@@ -537,22 +702,33 @@ async function vueStats() {
   const parPseudo = {};
   (contrib ?? []).forEach((c) => { const p = c.profils?.pseudo ?? '?'; parPseudo[p] = (parPseudo[p] ?? 0) + 1; });
   const ordre = Object.fromEntries(CHAMPS.map((c, i) => [c.cle, i]));
-  lignes.sort((a, b) => (ordre[a.champ] ?? 99) - (ordre[b.champ] ?? 99));
+  const trier = (l) => l.sort((a, b) => (ordre[a.champ] ?? 99) - (ordre[b.champ] ?? 99));
+  const nbIA = Math.max(0, ...ia.lignes.map((l) => Number(l.total)));
+  const ligne = (champ, ok, total) => {
+    const p = total ? Math.round((100 * ok) / total) : 0;
+    return `<tr><td>${CHAMPS_CLES.includes(champ) ? '<span class="cle-star">★</span> ' : ''}${esc(libelle(champ))}
+      <div class="barre"><i style="width:${p}%"></i></div></td><td class="num">${ok}/${total} · ${p} %</td></tr>`;
+  };
 
   app.querySelector('.page').innerHTML = `
     <section class="bloc">
-      <h2>Verdict</h2>
-      <p class="aide" style="margin:0 0 6px">Sur les 50 derniers scans validés, champs clés (domaine, cuvée, appellation, millésime, couleur) :</p>
-      <p style="margin:0;font-size:22px;font-weight:700;color:var(--bordeaux)">${taux === null ? '–' : taux.toFixed(1) + ' % corrigés'} ${verdict(taux, nbValides ?? 0)}</p>
-      <p class="aide" style="margin:8px 0 0;font-size:13px">Objectif pour l'intégrer à Œnoleptica : moins de 5 % de corrections, sur au moins 50 scans validés (${nbValides ?? 0} pour l'instant).</p>
+      <h2>🔍 Moteur sans IA <small style="color:var(--doux);font-weight:400">${esc(VERSION_LOCALE)}</small></h2>
+      <p class="aide" style="margin:0 0 6px">Banc d'essai : le moteur relit des bouteilles déjà validées et on compare avec la vérité. Champs clés justes :</p>
+      <p style="margin:0;font-size:22px;font-weight:700;color:var(--bordeaux)">${pct(local.fiabilite)} ${verdict(local.fiabilite, local.nbScans, 'Autonome')}</p>
+      <p class="aide" style="margin:8px 0 10px;font-size:13px">${local.nbScans} bouteille${local.nbScans > 1 ? 's' : ''} testée${local.nbScans > 1 ? 's' : ''} sur ${nbValides ?? 0} validée${(nbValides ?? 0) > 1 ? 's' : ''}. Objectif d'autonomie : 95 % de champs clés justes sur au moins 50 bouteilles.</p>
+      <button class="btn secondaire plein" id="banc">Tester les 5 prochaines bouteilles</button>
+      ${local.lignes.length ? `<table class="stats" style="margin-top:10px">
+        <tr><th>Champ</th><th class="num">Justes</th></tr>
+        ${trier(local.lignes).map((l) => ligne(l.champ, Number(l.justes), Number(l.total))).join('')}
+      </table>` : ''}
     </section>
     <section class="bloc">
-      <h2>Par champ</h2>
-      ${lignes.length ? `<table class="stats">
-        <tr><th>Champ</th><th class="num">Corrigés</th></tr>
-        ${lignes.map((l) => `<tr><td>${CHAMPS_CLES.includes(l.champ) ? '<span class="cle-star">★</span> ' : ''}${esc(libelle(l.champ))}
-          <div class="barre"><i style="width:${Math.min(100, l.taux)}%"></i></div></td>
-          <td class="num">${l.corrections}/${l.total} · ${l.taux} %</td></tr>`).join('')}
+      <h2>🤖 Moteur avec IA</h2>
+      <p class="aide" style="margin:0 0 6px">Sur les 50 derniers scans analysés par l'IA puis validés, champs clés non corrigés :</p>
+      <p style="margin:0;font-size:22px;font-weight:700;color:var(--bordeaux)">${pct(ia.fiabilite)} ${verdict(ia.fiabilite, nbIA, 'Fiable')}</p>
+      ${ia.lignes.length ? `<table class="stats" style="margin-top:10px">
+        <tr><th>Champ</th><th class="num">Justes</th></tr>
+        ${trier(ia.lignes).map((l) => ligne(l.champ, Number(l.total) - Number(l.corrections), Number(l.total))).join('')}
       </table>` : '<p class="aide">Pas encore de scan validé.</p>'}
     </section>
     <section class="bloc">
@@ -561,6 +737,26 @@ async function vueStats() {
         ${Object.entries(parPseudo).sort((a, b) => b[1] - a[1]).map(([p, n]) => `<tr><td>${esc(p)}</td><td class="num">${n} validé${n > 1 ? 's' : ''}</td></tr>`).join('')}
       </table>` : '<p class="aide">Personne pour l\'instant.</p>'}
     </section>`;
+
+  app.querySelector('#banc').onclick = async () => {
+    const [{ data: valides }, { data: faits }] = await Promise.all([
+      sb.from('scans').select('id').eq('statut', 'valide').order('valide_le', { ascending: false }).limit(1000),
+      sb.from('evaluations').select('scan_id').eq('version', VERSION_LOCALE).limit(20000),
+    ]);
+    const dejaFaits = new Set((faits ?? []).map((f) => f.scan_id));
+    const aFaire = (valides ?? []).map((v) => v.id).filter((i) => !dejaFaits.has(i)).slice(0, 5);
+    if (!aFaire.length) return toast('Toutes les bouteilles validées ont déjà été testées avec cette version');
+    let ok = 0;
+    for (const [n, scanId] of aFaire.entries()) {
+      try {
+        await evaluerScan(scanId, (m) => attente(`Bouteille ${n + 1}/${aFaire.length}`, m));
+        ok++;
+      } catch { /* on passe à la suivante */ }
+    }
+    fermerCouche();
+    toast(`${ok} bouteille${ok > 1 ? 's' : ''} testée${ok > 1 ? 's' : ''}`);
+    vueStats();
+  };
 }
 
 router();

@@ -1,7 +1,7 @@
 // Oeniscan — service worker : réseau d'abord (mises à jour GitHub immédiates), cache en secours
-const CACHE = 'oeniscan-lot2';
+const CACHE = 'oeniscan-lot3';
 const FICHIERS = [
-  './', './index.html', './styles.css', './app.js', './config.js', './manifest.webmanifest',
+  './', './index.html', './styles.css', './app.js', './config.js', './moteur-local.js', './referentiel.js', './manifest.webmanifest',
   './icons/logo.svg', './icons/icon-192.png', './icons/icon-512.png',
 ];
 

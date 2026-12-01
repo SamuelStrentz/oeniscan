@@ -1,7 +1,7 @@
 -- =====================================================================
 --  OENISCAN — schéma de la base centralisée (lot 1)
 --  À coller EN ENTIER dans Supabase > SQL Editor > New query, puis « Run ».
---  À n'exécuter qu'une seule fois, sur un projet vide.
+--  À n'exécuter qu'une seule fois, sur un projet vide, puis lancer maj-lot3.sql et cron.sql.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -256,3 +256,23 @@ select d.champ,
   join derniers on derniers.id = d.scan_id
  where not d.hors_schema
  group by d.champ;
+
+-- ---------------------------------------------------------------------
+-- 7. Droits d'accès à l'API (obligatoires sur les projets créés depuis mai 2026)
+-- ---------------------------------------------------------------------
+grant usage on schema public to authenticated, service_role;
+
+grant select, update                 on public.profils    to authenticated;
+grant select, insert, update, delete on public.scans      to authenticated;
+grant select, insert, delete         on public.photos     to authenticated;
+grant select, insert, update         on public.detections to authenticated;
+grant select, insert, update         on public.vins       to authenticated;
+grant select                         on public.stats_champs to authenticated;
+
+grant execute on function public.valider_scan(bigint, jsonb) to authenticated;
+grant execute on function public.mon_scan(bigint)            to authenticated;
+grant execute on function public.en_nombre(text)             to authenticated;
+
+grant all on all tables    in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant execute on all functions in schema public to service_role;

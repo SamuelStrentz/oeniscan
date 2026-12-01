@@ -217,3 +217,23 @@ table.stats td.num { text-align: right; white-space: nowrap; }
 }
 .toast.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
 .toast.erreur { background: var(--rouge); }
+
+/* ---------- Lot 3 : file d'attente, switch IA / sans IA, banc d'essai ---------- */
+.statut.en_attente { background: #E6EEF8; color: #2F5A8A; }
+.statut.en_cours { background: #EDE6F7; color: #5B3C8C; }
+.bandeau-statut.en_attente { background: #E6EEF8; color: #23456B; }
+.bandeau-statut.en_cours { background: #EDE6F7; color: #44296E; }
+.switch {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px;
+  background: #F1E9E5; border-radius: 14px; margin-bottom: 8px;
+}
+.switch button {
+  border: 0; border-radius: 10px; padding: 10px 6px; background: transparent;
+  font-weight: 600; color: var(--doux);
+}
+.switch button.actif { background: var(--carte); color: var(--bordeaux); box-shadow: var(--ombre); }
+.deux { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.feuille { max-height: 88vh; overflow-y: auto; }
+table.comparaison { font-size: 13px; }
+table.comparaison td { vertical-align: top; padding-right: 6px; word-break: break-word; }
+table.comparaison tr.ko td:not(:first-child) { color: var(--rouge); }
