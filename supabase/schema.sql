@@ -1,7 +1,7 @@
 -- =====================================================================
 --  OENISCAN — schéma de la base centralisée (lot 1)
 --  À coller EN ENTIER dans Supabase > SQL Editor > New query, puis « Run ».
---  À n'exécuter qu'une seule fois, sur un projet vide, puis lancer maj-lot3.sql et cron.sql.
+--  À n'exécuter qu'une seule fois, sur un projet vide, puis lancer maj-1.0.sql.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------

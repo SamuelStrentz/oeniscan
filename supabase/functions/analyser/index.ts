@@ -1,9 +1,10 @@
 // =====================================================================
-//  OENISCAN — moteur d'analyse (Supabase Edge Function « analyser »)
-//  Deux modes : { scan_id } depuis l'appli, ou { mode: "file" } toutes les
-//  10 min (pg_cron) pour vider la file d'attente. Envoie les photos à Gemini (offre gratuite) avec ce
-//  que la base a déjà appris, et range chaque champ détecté dans detections.
-//  Secrets requis : GEMINI_API_KEY, CRON_SECRET (relance automatique de la file)
+//  OENISCAN — affinage par l'IA (Supabase Edge Function « analyser »)
+//  Appelée par l'appli avec { scan_id }. ML Kit a déjà lu l'étiquette sur le
+//  téléphone : on envoie à Gemini (offre gratuite) ce texte + 2 photos de contrôle,
+//  et ce que la base a déjà appris. Gemini range les champs dans detections.
+//  Pas de tâche planifiée : c'est l'appli qui relance les affinages en attente.
+//  Secret requis : GEMINI_API_KEY
 //  Optionnel : MODELES_GEMINI = liste de modèles séparés par des virgules,
 //  essayés dans l'ordre (chaque modèle a son propre quota gratuit).
 // =====================================================================
@@ -26,13 +27,13 @@ const CHAMPS_FICHE = [
   "cp", "ville", "departement", "region", "pays",
 ];
 
-const CONSIGNES = `Tu es le moteur de lecture d'étiquettes de vin de l'application Oeniscan.
-On te donne plusieurs photos d'UNE SEULE bouteille : l'étiquette avant et la contre-étiquette, souvent sous plusieurs angles.
+const CONSIGNES = `Tu es le moteur de rangement des étiquettes de vin de l'application Oeniscan.
+On te donne le texte d'UNE bouteille déjà lu par un OCR (étiquette avant et contre-étiquette, souvent
+photographiées sous plusieurs angles), et une ou deux photos pour vérifier les passages douteux.
 
-Ta mission :
-1. Transcris fidèlement tout le texte lisible de chaque photo (texte_brut), sans corriger.
-2. Croise les photos entre elles (un mot illisible sur l'une peut être lisible sur une autre) et remplis les champs de la fiche.
-3. Ajoute TOUTES les autres informations présentes sur l'étiquette comme champs hors fiche.
+Ta mission : ranger ces informations dans les champs de la fiche, puis ajouter TOUTES les autres
+informations présentes comme champs hors fiche. L'OCR fait des fautes : corrige-les quand la photo
+ou le bon sens le permettent (lettres confondues, accents perdus, mots coupés).
 
 Champs de la fiche (utilise exactement ces clés) :
 - domaine : nom du domaine ou du château tel qu'écrit (ex. « Domaine de Méjane »)
@@ -51,29 +52,20 @@ Champs de la fiche (utilise exactement ces clés) :
 Champs hors fiche (clés en minuscules, sans accents, mots séparés par _), par exemple :
 mention_bio, certification, mise_en_bouteille, embouteilleur, sulfites, allergenes, numero_lot, medaille,
 classement, type_vin (tranquille, effervescent, moelleux, liquoreux…), sucrosite (brut, sec, demi-sec…),
-elevage, temperature_service, garde, accords, mention_femme_enceinte, recyclage, site_web, telephone.
-Invente une clé claire si besoin.
+elevage, temperature_service, garde, accords, site_web, telephone. Invente une clé claire si besoin.
 
 Règles :
 - Une seule valeur par champ. N'invente jamais : si un champ n'est pas lisible ou absent, ne le renvoie pas.
 - confiance : entre 0 et 1, sois honnête (0.95 = lu clairement ; 0.6 = deviné en partie ; 0.4 = déduit).
-- photo : l'identifiant de la photo où tu as lu la valeur (avant-1, arriere-2…) ou "deduit".
-- Utilise les dictionnaires fournis pour corriger une orthographe quand ta lecture en est très proche.
-- Tiens compte des corrections passées : elles montrent les erreurs que tu as déjà faites.
+- photo : l'identifiant de la photo d'où vient la valeur (avant-1, arriere-2…) ou "deduit".
+- Utilise les dictionnaires fournis pour corriger une orthographe quand la lecture en est très proche.
+- Tiens compte des corrections passées : elles montrent les erreurs déjà faites.
 - Réponds uniquement avec le JSON demandé.`;
 
 // Format de réponse imposé à Gemini
 const SCHEMA_REPONSE = {
   type: "OBJECT",
   properties: {
-    texte_brut: {
-      type: "ARRAY",
-      items: {
-        type: "OBJECT",
-        properties: { photo: { type: "STRING" }, texte: { type: "STRING" } },
-        required: ["photo", "texte"],
-      },
-    },
     champs: {
       type: "ARRAY",
       items: {
@@ -88,7 +80,7 @@ const SCHEMA_REPONSE = {
       },
     },
   },
-  required: ["texte_brut", "champs"],
+  required: ["champs"],
 };
 
 function reponse(corps: unknown, statut = 200) {
@@ -190,18 +182,28 @@ async function contexteApprentissage(admin: ReturnType<typeof createClient>) {
   return morceaux.join("\n\n");
 }
 
-// Analyse complète d'un scan déjà réservé (statut en_cours)
-async function traiterScan(admin: ReturnType<typeof createClient>, scanId: number) {
+type Admin = ReturnType<typeof createClient>;
+
+// Affinage d'un scan déjà réservé (ia_statut = en_cours)
+async function affiner(admin: Admin, scanId: number) {
   const cleApi = Deno.env.get("GEMINI_API_KEY");
   if (!cleApi) throw new Error("Secret GEMINI_API_KEY absent dans Supabase");
 
-  // Les photos, avant d'abord
+  const { data: scan } = await admin.from("scans").select("texte_brut").eq("id", scanId).single();
+  const texteBrut: { photo: string; texte: string }[] = Array.isArray(scan?.texte_brut) ? scan.texte_brut : [];
+
+  // Photos de contrôle : la 1re avant et la 1re arrière suffisent quand le texte est déjà lu
   const { data: photos } = await admin.from("photos").select("face, rang, chemin").eq("scan_id", scanId);
   if (!photos?.length) throw new Error("Aucune photo pour ce scan");
   photos.sort((a, b) => (a.face === b.face ? a.rang - b.rang : a.face === "avant" ? -1 : 1));
+  const aEnvoyer = texteBrut.length ? photos.filter((p) => p.rang === 1) : photos;
 
   const parts: unknown[] = [];
-  for (const p of photos) {
+  if (texteBrut.length) {
+    parts.push({ text: "TEXTE LU PAR L'OCR, PHOTO PAR PHOTO :\n\n" +
+      texteBrut.map((t) => `--- ${t.photo} ---\n${t.texte}`).join("\n\n") });
+  }
+  for (const p of aEnvoyer) {
     const { data: fichier, error } = await admin.storage.from("etiquettes").download(p.chemin);
     if (error || !fichier) throw new ErreurTemporaire(`Photo inaccessible pour l'instant : ${p.chemin}`);
     parts.push({ text: `Photo ${p.face}-${p.rang} :` });
@@ -209,12 +211,10 @@ async function traiterScan(admin: ReturnType<typeof createClient>, scanId: numbe
       inline_data: { mime_type: "image/jpeg", data: encodeBase64(new Uint8Array(await fichier.arrayBuffer())) },
     });
   }
-
   const appris = await contexteApprentissage(admin);
-  parts.push({ text: (appris ? appris + "\n\n" : "") + "Analyse cette bouteille et réponds avec le JSON demandé." });
+  parts.push({ text: (appris ? appris + "\n\n" : "") + "Range les informations de cette bouteille et réponds avec le JSON demandé." });
 
   const { modele, resultat, usage } = await appelerGemini(cleApi, parts);
-  const texte_brut = Array.isArray(resultat.texte_brut) ? resultat.texte_brut : [];
   const champs = Array.isArray(resultat.champs) ? resultat.champs : [];
 
   // Un seul résultat par champ (le plus sûr)
@@ -231,7 +231,13 @@ async function traiterScan(admin: ReturnType<typeof createClient>, scanId: numbe
     }
   }
 
-  // On remplace les détections précédentes (cas d'une relance)
+  // Validé entre-temps par un humain : on ne touche plus à rien
+  const { data: etat } = await admin.from("scans").select("statut").eq("id", scanId).single();
+  if (etat?.statut === "valide") {
+    await admin.from("scans").update({ ia_statut: "annule", verrou_le: null }).eq("id", scanId);
+    return { annule: true, nb_champs: 0, modele };
+  }
+
   await admin.from("detections").delete().eq("scan_id", scanId);
   const lignes = [...meilleurs.values()].map((c) => ({
     scan_id: scanId,
@@ -249,7 +255,7 @@ async function traiterScan(admin: ReturnType<typeof createClient>, scanId: numbe
   await admin.from("scans").update({
     statut: "analyse",
     moteur: "ia",
-    texte_brut,
+    ia_statut: "fait",
     modele,
     tokens_entree: usage.promptTokenCount ?? null,
     tokens_sortie: usage.candidatesTokenCount ?? null,
@@ -262,51 +268,23 @@ async function traiterScan(admin: ReturnType<typeof createClient>, scanId: numbe
   return { nb_champs: lignes.length, modele };
 }
 
-// Réserve un scan (évite que la file et le bouton le traitent en même temps)
-async function reserver(admin: ReturnType<typeof createClient>, scanId: number, statutsPermis: string[]) {
-  const { data } = await admin.from("scans")
-    .update({ statut: "en_cours", verrou_le: new Date().toISOString() })
-    .eq("id", scanId).in("statut", statutsPermis).select("id, tentatives");
-  return data?.[0] ?? null;
-}
-
-// En cas d'échec : retour en file avec délai croissant, ou erreur définitive
-async function echec(admin: ReturnType<typeof createClient>, scanId: number, tentatives: number, e: unknown) {
+// En cas d'échec : retour en file avec délai croissant, ou refus définitif
+async function echec(admin: Admin, scanId: number, tentatives: number, e: unknown) {
   const message = e instanceof Error ? e.message : String(e);
   if (e instanceof ErreurTemporaire) {
     const minutes = Math.min(15 * 2 ** tentatives, 360); // 15 min, 30, 1 h, 2 h, 4 h, puis 6 h
     await admin.from("scans").update({
-      statut: "en_attente",
+      ia_statut: "en_attente",
       tentatives: tentatives + 1,
       prochaine_tentative: new Date(Date.now() + minutes * 60_000).toISOString(),
       verrou_le: null,
       erreur: message,
     }).eq("id", scanId);
-    return { file: true, message, dans_minutes: minutes };
+    return { ok: false, file: true, message, dans_minutes: minutes };
   }
-  await admin.from("scans").update({ statut: "erreur", verrou_le: null, erreur: message }).eq("id", scanId);
-  return { file: false, message };
+  await admin.from("scans").update({ ia_statut: "echec", verrou_le: null, erreur: message }).eq("id", scanId);
+  return { ok: false, file: false, message };
 }
-
-// Mode file : traite quelques scans en attente, s'arrête au premier refus de Gemini
-async function traiterFile(admin: ReturnType<typeof createClient>) {
-  const { data: candidats } = await admin.from("scans").select("id")
-    .eq("statut", "en_attente").eq("moteur", "ia")
-    .or(`prochaine_tentative.is.null,prochaine_tentative.lte.${new Date().toISOString()}`)
-    .order("cree_le", { ascending: true }).limit(PAR_PASSAGE);
-  for (const c of candidats ?? []) {
-    const scan = await reserver(admin, c.id, ["en_attente"]);
-    if (!scan) continue;
-    try {
-      await traiterScan(admin, c.id);
-    } catch (e) {
-      const r = await echec(admin, c.id, scan.tentatives, e);
-      if (r.file) break; // Gemini indisponible : inutile d'insister pour les suivants
-    }
-  }
-}
-
-const PAR_PASSAGE = 2;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -314,33 +292,29 @@ Deno.serve(async (req) => {
   const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
   const corps = await req.json().catch(() => ({}));
 
-  // 1. Appel planifié (pg_cron) : on répond tout de suite et on travaille en arrière-plan
-  if (corps.mode === "file") {
-    const secret = Deno.env.get("CRON_SECRET");
-    if (!secret || req.headers.get("x-cron-secret") !== secret) return reponse({ erreur: "Refusé" }, 401);
-    // @ts-ignore EdgeRuntime est fourni par Supabase
-    EdgeRuntime.waitUntil(traiterFile(admin));
-    return reponse({ ok: true, mode: "file" }, 202);
-  }
-
-  // 2. Appel depuis l'appli : analyse immédiate d'un scan
   const jwt = (req.headers.get("Authorization") ?? "").replace("Bearer ", "");
   const { data: { user } } = await admin.auth.getUser(jwt);
   if (!user) return reponse({ erreur: "Non connecté" }, 401);
 
   const scanId = Number(corps.scan_id);
-  const { data: s } = await admin.from("scans").select("id, auteur, statut").eq("id", scanId).single();
+  const { data: s } = await admin.from("scans")
+    .select("id, auteur, statut, ia_statut, tentatives, verrou_le").eq("id", scanId).single();
   if (!s || s.auteur !== user.id) return reponse({ erreur: "Scan introuvable" }, 404);
-  if (s.statut === "valide") return reponse({ erreur: "Ce scan est déjà validé" }, 400);
-  if (s.statut === "en_cours") return reponse({ erreur: "Analyse déjà en cours" }, 409);
+  if (s.statut === "valide") return reponse({ ok: false, file: false, message: "Ce scan est déjà validé" });
 
-  const scan = await reserver(admin, scanId, ["brouillon", "en_attente", "analyse", "erreur"]);
-  if (!scan) return reponse({ erreur: "Analyse déjà en cours" }, 409);
+  // Réservation : un seul affinage à la fois par scan (un verrou de plus de 5 min est considéré perdu)
+  const verrouPerdu = s.ia_statut === "en_cours" && (!s.verrou_le || Date.now() - Date.parse(s.verrou_le) > 5 * 60_000);
+  if (s.ia_statut === "en_cours" && !verrouPerdu) return reponse({ ok: false, file: true, message: "Affinage déjà en cours", dans_minutes: 1 });
+  let reservation = admin.from("scans")
+    .update({ ia_statut: "en_cours", verrou_le: new Date().toISOString() }).eq("id", scanId);
+  reservation = s.ia_statut === null ? reservation.is("ia_statut", null) : reservation.eq("ia_statut", s.ia_statut);
+  const { data: reserve } = await reservation.select("id");
+  if (!reserve?.length) return reponse({ ok: false, file: true, message: "Affinage déjà en cours", dans_minutes: 1 });
+
   try {
-    const r = await traiterScan(admin, scanId);
+    const r = await affiner(admin, scanId);
     return reponse({ ok: true, ...r });
   } catch (e) {
-    const r = await echec(admin, scanId, scan.tentatives, e);
-    return reponse({ ok: false, ...r }, 200);
+    return reponse(await echec(admin, scanId, s.tentatives ?? 0, e));
   }
 });

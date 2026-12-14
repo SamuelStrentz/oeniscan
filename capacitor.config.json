@@ -1,0 +1,8 @@
+{
+  "appId": "perso.oeniscan",
+  "appName": "Oeniscan",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#FBF8F5"
+  }
+}

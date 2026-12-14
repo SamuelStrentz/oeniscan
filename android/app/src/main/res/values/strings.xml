@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Oeniscan</string>
+    <string name="title_activity_main">Oeniscan</string>
+    <string name="package_name">perso.oeniscan</string>
+    <string name="custom_url_scheme">perso.oeniscan</string>
+</resources>
